@@ -1,0 +1,134 @@
+name: Remove public commit email
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/remove-public-email.yml]
+permissions:
+  contents: write
+concurrency:
+  group: remove-public-commit-email
+  cancel-in-progress: false
+jobs:
+  sanitize:
+    if: github.repository_owner == 'updateyourworld-wq'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Rewrite email metadata and remove this temporary workflow
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_HEAD: d4f0aa64b5d9e6b66b8054be45b2ebdab34491b9
+          EXPECTED_COUNT: '17'
+        run: |
+          import base64, os, re, subprocess, tempfile
+          from pathlib import Path
+          
+          target_sha = os.environ["ORIGINAL_HEAD"]
+          expected_count = int(os.environ["EXPECTED_COUNT"])
+          creation_sha = os.environ["GITHUB_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          noreply = b"240657357+updateyourworld-wq@users.noreply.github.com"
+          workflow_path = ".github/workflows/remove-public-email.yml"
+          token = os.environ["GH_TOKEN"]
+          auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
+          work = Path(tempfile.mkdtemp(prefix="email-cleanup-"))
+          
+          def git(*args, data=None, extra_env=None, network=False):
+              env = os.environ.copy()
+              env["GIT_TERMINAL_PROMPT"] = "0"
+              if extra_env:
+                  env.update(extra_env)
+              cmd = ["git"]
+              if network:
+                  cmd += ["-c", "http.extraHeader=Authorization: Basic " + auth]
+              cmd += ["-C", str(work), *args]
+              p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+              if p.returncode:
+                  safe = p.stderr.decode(errors="replace").replace(token, "[redacted]").replace(auth, "[redacted]")
+                  raise RuntimeError("Git operation failed: " + safe)
+              return p.stdout
+          
+          git("init", "--bare", ".")
+          git("remote", "add", "origin", "https://github.com/" + repo + ".git")
+          git("fetch", "--no-tags", "origin", "refs/heads/main:refs/heads/main", network=True)
+          head = git("rev-parse", "refs/heads/main").decode().strip()
+          assert head == creation_sha, "Branch advanced; refusing to overwrite newer work"
+          git("merge-base", "--is-ancestor", target_sha, head)
+          changed = git("diff-tree", "--no-commit-id", "--name-only", "-r", target_sha, head).decode().splitlines()
+          assert changed == [workflow_path], "Unexpected file changes"
+          original_tree = git("rev-parse", target_sha + "^{tree}").strip()
+          revisions = git("rev-list", "--topo-order", "--reverse", head).decode().splitlines()
+          originals = git("rev-list", "--topo-order", "--reverse", target_sha).decode().splitlines()
+          assert len(originals) == expected_count, "Original history changed"
+          assert revisions[:expected_count] == originals, "Unexpected history topology"
+          extra_count = len(revisions) - expected_count
+          assert 1 <= extra_count <= 5, "Unexpected cleanup history length"
+          for extra in revisions[expected_count:]:
+              p = git("show", "-s", "--format=%P", extra).decode().split()
+              assert len(p) == 1, "Unexpected cleanup merge"
+              paths = git("diff-tree", "--no-commit-id", "--name-only", "-r", p[0], extra).decode().splitlines()
+              assert paths == [workflow_path], "Cleanup commit changed other files"
+          target_email = git("show", "-s", "--format=%ae", target_sha).strip()
+          assert target_email and target_email != noreply, "No personal address found at original head"
+          mapping = {}
+          changed_authors = 0
+          
+          def email_of(line):
+              m = re.search(br"<([^<>]+)>", line)
+              return m.group(1) if m else None
+          
+          for old in revisions:
+              raw = git("cat-file", "commit", old)
+              header, message = raw.split(b"\n\n", 1)
+              output = []
+              skipping = False
+              for line in header.split(b"\n"):
+                  if line.startswith(b" "):
+                      if not skipping:
+                          output.append(line)
+                      continue
+                  key = line.split(b" ", 1)[0]
+                  skipping = key in (b"gpgsig", b"gpgsig-sha256")
+                  if skipping:
+                      continue
+                  assert key != b"mergetag", "Signed merge tag requires separate handling"
+                  if key == b"parent":
+                      previous = line.split(b" ", 1)[1].decode()
+                      line = b"parent " + mapping[previous].encode()
+                  elif key in (b"author", b"committer") and email_of(line) == target_email:
+                      line = line.replace(b"<" + target_email + b">", b"<" + noreply + b">", 1)
+                      if key == b"author":
+                          changed_authors += 1
+                  output.append(line)
+              rewritten = b"\n".join(output) + b"\n\n" + message
+              assert target_email not in rewritten, "Personal address remains in commit content"
+              new = git("hash-object", "-t", "commit", "-w", "--stdin", data=rewritten).decode().strip()
+              assert git("rev-parse", old + "^{tree}") == git("rev-parse", new + "^{tree}"), "File tree changed"
+              mapping[old] = new
+          
+          assert changed_authors >= expected_count, "Not all original authors were rewritten"
+          clean_head = mapping[head]
+          final_tree = original_tree
+          identity = {
+              "GIT_AUTHOR_NAME": "Chanic",
+              "GIT_AUTHOR_EMAIL": noreply.decode(),
+              "GIT_COMMITTER_NAME": "Chanic",
+              "GIT_COMMITTER_EMAIL": noreply.decode(),
+          }
+          final = git("commit-tree", final_tree.decode(), "-p", clean_head,
+                      data=b"Remove temporary email privacy cleanup workflow\n", extra_env=identity).decode().strip()
+          all_commits = git("rev-list", final).decode().splitlines()
+          assert len(all_commits) == expected_count + extra_count + 1, "Unexpected final history length"
+          for sha in all_commits:
+              assert target_email not in git("cat-file", "commit", sha), "Personal address found in final history"
+          assert git("rev-parse", final + "^{tree}").strip() == original_tree
+          git("push", "--force-with-lease=refs/heads/main:" + creation_sha,
+              "origin", final + ":refs/heads/main", network=True)
+          remote = git("ls-remote", "origin", "refs/heads/main", network=True).decode().split()[0]
+          assert remote == final, "Remote verification failed"
+          print("Rewritten original commits:", expected_count)
+          print("Personal email occurrences in reachable commit content: 0")
+          print("Current files unchanged; temporary workflow removed")
+          print("Verified main HEAD:", final)
+          
